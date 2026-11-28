@@ -1,10 +1,16 @@
 # ClinicalSearch
 
-An information retrieval project for searching a corpus of disease articles. The final app combines a React interface, a FastAPI backend, and an Apache Solr index. It supports semantic search using MiniLM embeddings, text search through the API, and autocomplete.
+A search engine for **3,771 disease reference articles**, built with React, FastAPI, and Apache Solr.
 
-- [Milestone 1](Milestone1/README.md) covers corpus collection and preparation.
-- [Milestone 2](Milestone2/) contains keyword-search queries, relevance judgments, and evaluation scripts.
-- [Milestone 3](Milestone3/) contains the final application, schema, and precomputed vectors.
+## Key Features
+
+- **Semantic search** uses MiniLM embeddings and Solr vector search to retrieve relevant articles. [Final application](Milestone3/)
+- **Keyword search and relevance evaluation** pair a lexical search endpoint with judged queries and evaluation scripts. [Evaluation assets](Milestone2/)
+- **Search interface** offers autocomplete and highlights matching passages in results.
+
+![ClinicalSearch interface showing the search bar and results](Milestone3/image.png)
+
+See the [corpus preparation notes](Milestone1/README.md) for how the articles were collected.
 
 ## Run the final application
 
