@@ -1,4 +1,6 @@
 uvicorn
 fastapi
 httpx
-sentence_transformers
+sentence-transformers
+torch
+numpy

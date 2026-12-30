@@ -1,85 +1,69 @@
-# ClinicalSearch
+# ClinicalSearch — Hybrid Reranking (Historical Implementation)
 
-An academic information retrieval project for searching **3,771 disease reference articles** using React, FastAPI, Apache Solr, and sentence-transformer embeddings.
+This branch preserves **Lucas Alfonsi's original hybrid retrieval implementation** from the FEUP Information Retrieval (PRI) project, developed in December 2025. It is a historical prototype, separate from the team's final Solr-native vector search implementation on [main](https://github.com/Lucasalf21/PRI-disease_search/tree/main).
 
-The project explores the complete search pipeline, from corpus acquisition and preprocessing to lexical retrieval, relevance evaluation, and a semantic search interface.
+The implementation originated in the coursework branch `semantic_search_lucas`, specifically commits `484f1c5` and `e9f51c0`. This portfolio branch reproduces the original tracked Milestone 3 changes without exposing the private repository history.
 
-![ClinicalSearch interface showing the search bar and results](Milestone3/image.png)
+## Hybrid Retrieval
 
-## Key Features
+- **Candidate generation:** Solr eDisMax retrieves up to 100 lexical candidates.
+- **Semantic scoring:** the backend embeds the query using `all-MiniLM-L6-v2` and computes dot products against L2-normalized document embeddings.
+- **Score fusion:** lexical scores are min-max normalized across candidates. Semantic similarity is weighted at 0.7 and lexical score at 0.3; semantic scores below 0.2 are clamped to zero.
+- **Reranking:** candidates are sorted by the fused score, then paginated before being returned to the React interface.
 
-- **Semantic retrieval:** embeds queries with `all-MiniLM-L6-v2` and retrieves articles using Solr's k-nearest-neighbour search over 384-dimensional vectors with cosine similarity.
-- **Lexical retrieval:** a separate eDisMax endpoint uses field and phrase boosts to prioritise disease names, overviews, symptoms, and treatment information.
-- **Search interface:** disease-name autocomplete, topic filters, pagination, highlighted excerpts, and links to the original articles.
-- **Retrieval evaluation:** six judged queries, relevance judgments, TREC-compatible evaluation scripts, and precision-recall plotting.
-
-## Architecture and Project Structure
-
-| Component | Responsibility |
-| --- | --- |
-| [Milestone 1](Milestone1/) | Collect and structure disease-reference content, analyse the corpus and convert it into CSV. |
-| [Milestone 2](Milestone2/) | Define the Solr schema, construct lexical queries, and evaluate the ranked results against relevance judgments. |
-| [Milestone 3](Milestone3/) | Generate document embeddings, configure the vector index, and serve search through the web application. |
-
-The React application calls the FastAPI backend, which embeds the query and submits it to the Solr index. Solr returns candidate articles and highlighting data, which the backend converts into paginated search results. The application uses the semantic endpoint by default; the lexical endpoint remains available separately for experimentation.
-
-The supplied semantic corpus contains precomputed document embeddings. [The embedding generator](Milestone3/get_embeddings.py) combines the structured disease fields into a single input, allowing the index to be rebuilt without training a custom model. The source acquisition workflow is documented in [Milestone 1](Milestone1/README.md).
-
-## Run the final application
-
-### Prerequisites
-
-- Docker with Docker Compose
-- Python 3 and curl on the host
-- Internet access for the initial container builds and model download
-
-Use a dedicated, fresh Solr container. From the repository root:
-
-```bash
-cd Milestone3
-docker run --name pri_proj -d -p 8984:8983 solr:9 solr-precreate diseases
+```text
+Query → Solr eDisMax → top 100 candidates
+                            ↓
+       MiniLM similarity + normalized lexical score
+                            ↓
+                 Hybrid rerank → pagination
 ```
 
-Once the Solr core is ready, load the schema and import the supplied semantic corpus. The initializer maps field names to the schema and preserves the original IDs and vectors.
+Implementation: [semantic_rerank in backend/main.py](Milestone3/backend/main.py).
+
+## Run the historical prototype
+
+You need Docker, Python 3, Node.js (a version compatible with Vite) and network access for the MiniLM checkpoint. Use a dedicated Solr development instance, distinct from the final application.
+
+1. From the repository root, start Solr with the Milestone 2 directory mounted for lexical schema and corpus ingestion:
 
 ```bash
-./script.sh
-docker compose up --build
+cd Milestone2
+docker run --name pri_hybrid -d -p 8984:8983 -v "${PWD}:/data" solr:9 solr-precreate diseases
+# Wait until Solr is ready, then apply the lexical schema and import documents.
+curl -X POST -H 'Content-Type: application/json' --data-binary @schema.json http://localhost:8984/solr/diseases/schema
+docker exec pri_hybrid solr post -c diseases /data/diseases_dataset.csv
 ```
 
-The Solr document count should be 3,771. Open:
-
-- [Search interface](http://localhost:5173)
-- [Interactive API documentation](http://localhost:8000/docs)
-- [Solr administration](http://localhost:8984/solr)
-
-The first semantic query downloads the model checkpoint. Subsequent queries use the downloaded model files.
-
-### API endpoints
-
-| Endpoint | Description |
-| --- | --- |
-| `GET /semantic_search?q=heart+disease` | Vector-based document retrieval |
-| `GET /search?q=heart+disease` | Weighted lexical retrieval |
-| `GET /autocomplete?q=diab` | Disease-name prefix suggestions |
-
-Both search endpoints accept pagination and an optional topic filter.
-
-To stop the demo, run from `Milestone3`:
+2. In a new terminal from the repository root, start the backend:
 
 ```bash
-docker compose down
-docker stop pri_proj
+cd Milestone3/backend
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python main.py
 ```
 
-## Evaluation
+3. In another terminal from the repository root:
 
-[Milestone 2](Milestone2/) contains six judged queries and scripts for converting query results and relevance judgments into TREC format, running [trec_eval](https://github.com/usnistgov/trec_eval), and plotting precision-recall curves.
+```bash
+cd Milestone3/frontend
+npm ci
+npm run dev
+```
 
-The evaluation requires the Milestone 2 lexical schema and a local build of `trec_eval` under `Milestone2/trec_eval`. Its [index setup script](Milestone2/script.sh) recreates the `diseases` core, so use a separate development container from the semantic application before running [evaluate.sh](Milestone2/evaluate.sh).
+Open the local Vite development URL printed in the terminal. Compare the historical hybrid and lexical methods with the same query:
 
-These assets support offline retrieval experiments; they are not a validation of clinical accuracy or a benchmark of the final semantic endpoint.
+```bash
+curl 'http://localhost:8000/search?q=heart+disease&method=semantic'
+curl 'http://localhost:8000/search?q=heart+disease&method=lexical'
+```
 
-## Project Status
+Stop the local services with Ctrl+C and `docker stop pri_hybrid`. The instructions describe the historical setup; the full application has not been independently run during publication of this snapshot.
 
-ClinicalSearch is a university information retrieval prototype, not a diagnostic or medical advice system. The repository includes the application code, corpus, index schema and evaluation assets for local experimentation.
+## Scope and limitations
+
+The embedding cache is built on demand and fetches at most 2,000 Solr documents. Candidates without cached embeddings may be skipped; the historical API reports Solr's pre-reranking total. This implementation is a proof of concept for lexical–semantic score fusion, not a claim of exhaustive corpus reranking or improved MAP. The final integrated implementation uses a different vector retrieval approach and remains on `main`.
+
+Academic information retrieval project, not a medical diagnostic or advice system.

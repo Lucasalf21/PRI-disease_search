@@ -1,5 +1,34 @@
-# ClinicalSearch application
+# how to run
 
-See the [repository setup instructions](../README.md#run-the-final-application) to start Solr, import the corpus, and run the backend and frontend with Docker Compose.
+First make sure you are running the solr container same way as Milestone2
 
-![Application view](image.png)
+
+## To run the backend
+
+First install the dependencies
+~~~
+cd backend
+pip3 install -r requirements.txt
+~~~
+then run the main
+~~~
+python3 main.py
+~~~
+
+## To run the frontend
+
+NOTE: make sure you have node installed in your machine
+
+First install the dependencies:
+
+~~~
+cd frontend
+npm install
+~~~
+
+Then run it 
+~~~
+npm run dev
+~~~
+
+![application view](image.png)

@@ -1,384 +1,373 @@
+from __future__ import annotations
+
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 import traceback
 import os
-import utils
+from typing import Dict, List, Optional
 
-app = FastAPI()
+from sentence_transformers import SentenceTransformer
+import numpy as np
 
-# Configuration
-SOLR_CORE_URL = "http://localhost:8983/solr/your_core_name/select"
-MAX_SEMANTIC_RESULTS = 500
 
-TOPIC_MAPPING = {
-    "Cardiovascular": "heart cardiac artery vein blood pressure stroke pulse",
-    "Respiratory": "lung pulmonary breath airway asthma pneumonia bronchitis",
-    "Neurological": "brain nerve mental memory alzheimer dementia headache seizure",
-    "Gastrointestinal": "stomach gut intestine digestion bowel liver abdomen",
-    "Dermatological": "skin rash itch hair nail dermis eczema acne",
-}
+# ===========================
+# FastAPI app & CORS
+# ===========================
 
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # Allow all for development
+    allow_origins=["*"],  # Allow all for development
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# CORRECT URL based on your previous messages
-SOLR_CORE_URL = os.getenv("SOLR_URL", "http://localhost:8984/solr/diseases/select")
+# ===========================
+# Solr configuration
+# ===========================
 
-def merge_highlighting(doc, highlights):
+# Replace this with the actual core URL if different
+# Example: "http://localhost:8983/solr/cleveland_diseases/select"
+SOLR_CORE_URL = os.getenv(
+    "SOLR_CORE_URL",
+    "http://localhost:8984/solr/diseases/select",
+)
+
+# ===========================
+# Semantic search globals
+# ===========================
+
+# Lightweight, widely-used sentence transformer
+SEMANTIC_MODEL = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+
+# Cache of document embeddings: doc_id -> np.ndarray (L2-normalised)
+DOC_EMBEDDINGS: Dict[str, np.ndarray] = {}
+
+# Flag so we only build document embeddings once per server run
+EMBEDDINGS_READY: bool = False
+
+
+# ===========================
+# Helpers: highlighting & snippets
+# ===========================
+
+def merge_highlighting(doc: dict, highlighting: dict) -> dict:
     """
-    Safely merges Solr highlights into the document.
-    Solr highlighting keys usually match the document's Unique Key.
+    Merge Solr highlighting into the document.
+    We focus on 'overview' and 'symptoms_and_causes' fields.
     """
-    if not highlights:
-        return doc
-        
-    # 1. Try to find the Unique ID of this doc
-    # Solr usually returns the unique key as the dictionary key in 'highlighting'
-    # We try common field names for the ID:
-    doc_id = doc.get("id") or doc.get("source_url") or doc.get("disease_name")
-    
-    # If we still can't find an ID, we can't map the highlight
-    if not doc_id:
+    # Determine document key used by Solr highlighting map
+    doc_key = doc.get("id") or doc.get("source_url") or doc.get("disease_name")
+    if not doc_key:
         return doc
 
-    # 2. Look up the highlight using the found ID
-    # We use str() because sometimes Solr returns IDs as numbers, but keys are strings
-    hl = highlights.get(str(doc_id))
-    
-    if not hl:
-        return doc
-    
-    # 3. Extract the snippet from your specific fields
-    # We look for the first field that has a highlight
-    snippet_list = (
-        hl.get("overview") or 
-        hl.get("symptoms_and_causes") or 
-        hl.get("diagnosis_and_tests") or
-        hl.get("disease_name")
-    )
-    
-    if snippet_list and len(snippet_list) > 0:
-        doc["snippet"] = snippet_list[0] # Add 'snippet' field for UI
-        
+    hl_fields = highlighting.get(str(doc_key), {}) or {}
+
+    # Fields we care about
+    for field in ["overview", "symptoms_and_causes"]:
+        if field in hl_fields and hl_fields[field]:
+            # Solr usually returns a list of highlighted fragments
+            highlighted_text = " ... ".join(hl_fields[field])
+            doc[field] = highlighted_text
+
+    # Build a snippet field to send to the frontend
+    # Prefer highlighted overview, then highlighted symptoms, then plain overview
+    snippet = ""
+    if isinstance(doc.get("overview"), str) and doc["overview"].strip():
+        snippet = doc["overview"]
+    elif isinstance(doc.get("symptoms_and_causes"), str) and doc["symptoms_and_causes"].strip():
+        snippet = doc["symptoms_and_causes"]
+
+    # Optionally truncate snippet while preserving HTML tags
+    # For simplicity, we just keep it as-is; the frontend handles styling.
+    doc["snippet"] = snippet
+
     return doc
 
 
-@app.get("/autocomplete")
-async def autocomplete(q: str = Query(..., min_length=1)):
-    try:
-        # We use a wildcard search on disease_name to find matches starting with the input
-        # e.g., q=dia* will find "Diabetes"
-        clean_q = q.strip()
-        if not clean_q:
-            return []
-            
-        params = {
-            "q": f"disease_name:{clean_q}*", # Wildcard prefix search
-            "rows": 5,                       # Limit to 5 suggestions
-            "fl": "disease_name",            # Only return the name
-            "wt": "json",
-            "indent": "true"
-        }
+# ===========================
+# Helpers: semantic embeddings
+# ===========================
 
-        async with httpx.AsyncClient() as client:
-            response = await client.get(SOLR_CORE_URL, params=params, timeout=5.0)
-            
-        data = response.json()
-        docs = data.get("response", {}).get("docs", [])
-        
-        # Extract names and remove duplicates
-        suggestions = []
-        seen = set()
-        for doc in docs:
-            name = doc.get("disease_name")
-            if name and name not in seen:
-                suggestions.append(name)
-                seen.add(name)
-                
-        return suggestions
+def _extract_full_text(doc: dict) -> str:
+    """
+    Build a single text string from all disease-related fields for embedding.
+    Handles both strings and list-valued Solr fields.
+    """
+    text_parts: List[str] = []
 
-    except Exception as e:
-        print(f"Autocomplete Error: {e}")
-        return [] # Return empty list on error so UI doesn't break
+    fields = [
+        "disease_name",
+        "overview",
+        "symptoms_and_causes",
+        "diagnosis_and_tests",
+        "management_and_treatment",
+        "outlook_prognosis",
+        "prevention",
+        "living_with",
+        "additional_common_questions",
+        "suggestions",
+    ]
 
-
-@app.get("/semantic_search")
-async def semantic_search(
-    q: str = "*:*", 
-    page: int = 1, 
-    rows: int = 10,
-    topic: str | None = None
-):
-    try:
-        start = (page - 1) * rows
-        
-        # Base Solr parameters
-        params = {
-            "rows": rows,
-            "start": start,
-            "wt": "json",
-            "fl": "id,disease_name,source_url,overview,score", 
-            "fq": [],
-            "hl": "true",
-            "hl.fl": "overview,symptoms_and_causes", 
-            "hl.method": "original", # 'original' is often more reliable for hl.q overrides than 'unified'
-            "hl.tag.pre": "<mark>", 
-            "hl.tag.post": "</mark>",
-            "hl.simple.pre": "<mark>",
-            "hl.simple.post": "</mark>",
-            "hl.requireFieldMatch": "false"
-        }
-
-        # --- LOGIC: Vector Search vs Standard Search ---
-        if q and q != "*:*" and q != "*":
-            # 1. Generate Vector
-            vector = utils.text_to_embedding(q)
-            current_request_depth = start + rows
-            top_k = max(MAX_SEMANTIC_RESULTS, current_request_depth)
-            # 2. Use Solr's KNN Query Parser
-            # CHANGED: 'f=semantic_vector' to match your schema
-            params["q"] = f"{{!knn f=semantic_vector topK={top_k}}}{vector}"
-            params["hl.q"] = q
+    for f in fields:
+        if f not in doc or doc[f] is None:
+            continue
+        value = doc[f]
+        if isinstance(value, list):
+            text_parts.extend(str(v) for v in value)
         else:
-            # Fallback to standard match-all
-            params["q"] = "*:*"
+            text_parts.append(str(value))
 
-        # --- LOGIC: Apply the Virtual Filter ---
-        if topic and topic in TOPIC_MAPPING:
-            keywords = TOPIC_MAPPING[topic]
-            or_query = "(" + " OR ".join(keywords.split()) + ")"
-            
-            filter_fields = [
-                "disease_name", 
-                "overview", 
-                "symptoms_and_causes",
-                "diagnosis_and_tests",
-                "management_and_treatment"
-            ]
-            
-            filter_parts = [f"{field}:{or_query}" for field in filter_fields]
-            filter_str = " OR ".join(filter_parts)
-            
-            params["fq"].append(filter_str)
+    return " ".join(text_parts)
 
-        async with httpx.AsyncClient() as client:
-            # Use POST because vector queries can be very long
-            response = await client.post(SOLR_CORE_URL, data=params, timeout=10.0)
 
-        if response.status_code != 200:
-            print(f"--- SOLR API ERROR ---")
-            print(f"Status: {response.status_code}")
-            print(f"Body: {response.text}")
-            raise HTTPException(status_code=500, detail=f"Solr Error: {response.text}")
+async def build_embeddings_if_needed() -> None:
+    """
+    Fetch all docs from Solr once, build embeddings and cache them in DOC_EMBEDDINGS.
+    Safe to call multiple times; work is only done once.
+    """
+    global EMBEDDINGS_READY
 
-        data = response.json()
-        print(data)
-        # Parse Solr Response Structure
-        raw_docs = data.get("response", {}).get("docs", [])
-        total_found = data.get("response", {}).get("numFound", 0)
-        highlighting = data.get("highlighting", {})
+    if EMBEDDINGS_READY:
+        return
 
-        clean_results = []
-        
-        for doc in raw_docs:
-            doc_id = doc.get("id", doc.get("source_url"))
-            
-            snippet = ""
-            doc_highlights = highlighting.get(doc_id, {})
-            
-            if doc_highlights.get("overview"):
-                snippet = doc_highlights["overview"][0]
-            elif doc_highlights.get("symptoms_and_causes"):
-                snippet = doc_highlights["symptoms_and_causes"][0]
-            else:
-                # Fallback to raw text if no keywords matched for highlighting
-                full_overview = doc.get("overview", "")
-                if isinstance(full_overview, list): full_overview = " ".join(full_overview)
-                snippet = full_overview[:200] + "..." if len(full_overview) > 200 else full_overview
+    params = {
+        "q": "*:*",
+        "fl": (
+            "id,disease_name,overview,symptoms_and_causes,diagnosis_and_tests,"
+            "management_and_treatment,outlook_prognosis,prevention,living_with,"
+            "additional_common_questions,suggestions,source_url"
+        ),
+        "rows": 2000,  # should be >= collection size; adjust if needed
+        "wt": "json",
+    }
 
-            clean_results.append({
-                "id": doc_id,
-                "title": doc.get("disease_name", "Untitled"),
-                "url": doc.get("source_url", "#"),
-                "snippet": snippet,
-                "meta": "Medical Text" 
-            })
+    async with httpx.AsyncClient() as client:
+        resp = await client.get(SOLR_CORE_URL, params=params, timeout=30.0)
 
-        return {
-            "results": clean_results,
-            "total": total_found,
-            "facets": {}
-        }
+    resp.raise_for_status()
+    data = resp.json()
+    docs = data.get("response", {}).get("docs", [])
 
-    except Exception as e:
-        print("--- PYTHON SERVER ERROR ---")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+    ids: List[str] = []
+    texts: List[str] = []
 
-# old EP with normal text
+    for doc in docs:
+        doc_id = doc.get("id") or doc.get("source_url") or doc.get("disease_name")
+        if not doc_id:
+            continue
+        doc_id = str(doc_id)
+
+        full_text = _extract_full_text(doc)
+        if not full_text.strip():
+            continue
+
+        ids.append(doc_id)
+        texts.append(full_text)
+
+    if not texts:
+        EMBEDDINGS_READY = True
+        return
+
+    # Encode and L2-normalise all document texts
+    embeddings = SEMANTIC_MODEL.encode(texts, normalize_embeddings=True)
+
+    for doc_id, emb in zip(ids, embeddings):
+        DOC_EMBEDDINGS[doc_id] = emb
+
+    EMBEDDINGS_READY = True
+    print(f"[semantic] Built embeddings for {len(DOC_EMBEDDINGS)} docs")
+
+
+def semantic_rerank(
+    raw_docs: List[dict],
+    query: str,
+    top_k: Optional[int] = None,
+    alpha: float = 0.7,  # weight for semantic vs lexical
+) -> List[dict]:
+    query = (query or "").strip()
+    if not query or not DOC_EMBEDDINGS:
+        return raw_docs
+
+    q_vec = SEMANTIC_MODEL.encode([query], normalize_embeddings=True)[0]
+
+    # Collect semantic + lexical scores
+    scored_docs: List[dict] = []
+    semantic_scores: List[float] = []
+    lexical_scores: List[float] = []
+
+    for doc in raw_docs:
+        doc_id = doc.get("id") or doc.get("source_url") or doc.get("disease_name")
+        if not doc_id:
+            continue
+        doc_id = str(doc_id)
+
+        emb = DOC_EMBEDDINGS.get(doc_id)
+        if emb is None:
+            continue
+
+        sem = float(np.dot(q_vec, emb))
+        lex = float(doc.get("score", 0.0))
+
+        doc["_semantic_score"] = sem
+        doc["_lexical_score"] = lex
+
+        scored_docs.append(doc)
+        semantic_scores.append(sem)
+        lexical_scores.append(lex)
+
+    if not scored_docs:
+        return raw_docs
+
+    # Min-max normalise lexical scores to [0, 1]
+    lex_min, lex_max = min(lexical_scores), max(lexical_scores)
+    if lex_max > lex_min:
+        for d in scored_docs:
+            lex = float(d["_lexical_score"])
+            d["_lexical_norm"] = (lex - lex_min) / (lex_max - lex_min)
+    else:
+        for d in scored_docs:
+            d["_lexical_norm"] = 0.0
+
+    # Optionally, clamp very low semantic scores to avoid random matches
+    for d in scored_docs:
+        sem = d["_semantic_score"]
+        if sem < 0.2:  # tweak threshold
+            sem = 0.0
+        lex_norm = d["_lexical_norm"]
+        d["_final_score"] = alpha * sem + (1.0 - alpha) * lex_norm
+
+    scored_docs.sort(key=lambda d: d["_final_score"], reverse=True)
+
+    if top_k is not None:
+        scored_docs = scored_docs[:top_k]
+
+    return scored_docs
+
+
+
+# ===========================
+# Routes
+# ===========================
+
+@app.get("/health")
+async def health_check():
+    return {"status": "ok"}
+
+
 @app.get("/search")
 async def search_index(
-    q: str = "*:*", 
-    page: int = 1, 
-    rows: int = 10,
-    topic: str | None = None
+    q: str = Query("*:*", description="Search query string"),
+    page: int = Query(1, ge=1),
+    rows: int = Query(10, ge=1, le=100),
+    topic: Optional[str] = Query(None, description="Optional disease topic filter"),
+    method: str = Query("semantic", description="ranking method: 'semantic' or 'lexical'"),
 ):
+    """
+    Main search endpoint.
+
+    1. Uses Solr (EDisMax) to retrieve lexical candidates.
+    2. Optionally re-ranks them using semantic similarity to the query.
+    3. Returns cleaned results to the React frontend.
+    """
     try:
         start = (page - 1) * rows
         
-        # --- ENHANCEMENT 1: Expanded Search Scope (qf) ---
-        # We assign weights (boosts) to fields based on importance.
-        # disease_name (Title) gets the highest boost (^5).
-        search_fields = [
-            "disease_name^5",
-            "overview^3",
-            "symptoms_and_causes^2",
-            "management_and_treatment^2",  # Crucial for queries about cures/drugs
-            "diagnosis_and_tests^1.5",     # Crucial for queries about tests
-            "prevention^1",
-            "living_with^1",
-            "outlook_prognosis^1",
-            "additional_common_questions^0.5",
-            "suggestions^0.5"
-        ]
+        # If we're in semantic mode, always pull a bigger pool from the top
+        is_semantic = (method.lower() == "semantic" and q.strip() != "*:*")
 
-        # --- ENHANCEMENT 2: Phrase Boosting (pf) ---
-        # If the user's terms appear as an exact phrase in these fields, 
-        # boost the score significantly.
-        phrase_fields = [
-            "disease_name^10",
-            "overview^5",
-            "symptoms_and_causes^3"
-        ]
+        if is_semantic:
+            candidate_rows = 100   # or 50 / 200, play with this
+            params_rows = candidate_rows
+            params_start = 0       # always from top
+        else:
+            params_rows = rows
+            params_start = start
 
         # Base Solr parameters
         params = {
             "q": q,
-            "rows": rows,
-            "start": start,
+            "rows": params_rows,
+            "start": params_start,
             "wt": "json",
             "defType": "edismax",
-            
-            # Query Fields with Boosts
-            "qf": " ".join(search_fields),
-            
-            # Phrase Fields: Boosts exact phrase matches
-            "pf": " ".join(phrase_fields),
-            
-            # Phrase Slop: How far apart can words be to still count as a phrase match?
-            "ps": "10", 
-            
-            # Minimum Should Match (mm):
-            # "2<-1": If query has 1 or 2 words, require all. 
-            # If >2 words, allow 1 to be missing. This makes queries "generic" & forgiving.
-            "mm": "2<-1", 
-            
-            # Tie Breaker: 
-            # If a term matches multiple fields (Title AND Overview), 
-            # add 0.1 * score of lower fields. Helps dense documents rank higher.
-            "tie": "0.1",
-
-            # Highlighting setup
+            "qf": "disease_name^3 overview^2 symptoms_and_causes",
             "hl": "on",
-            # Highlight in the most descriptive fields
-            "hl.fl": "overview,symptoms_and_causes,management_and_treatment,diagnosis_and_tests",
-            "hl.tag.pre": "<mark>", 
-            "hl.tag.post": "</mark>",
-            "hl.simple.pre": "<mark>",
-            "hl.simple.post": "</mark>",
-            "fq": [] # Filter Queries container
+            "hl.fl": "overview,symptoms_and_causes",
+            "hl.simple.pre": '<em class="highlight">',
+            "hl.simple.post": "</em>",
+            "fq": [],
+            "fl": "*,score",
         }
 
-        # --- LOGIC: Apply the Virtual Filter ---
-        if topic and topic in TOPIC_MAPPING:
-            keywords = TOPIC_MAPPING[topic]
-            # Format keywords for Solr: (word1 OR word2 OR word3)
-            # We use .split() to ensure clean separation
-            or_query = "(" + " OR ".join(keywords.split()) + ")"
-            
-            # --- ENHANCEMENT 3: Broader Filter Scope ---
-            # Don't limit filtering to just overview. If "Brain" is mentioned in 
-            # "Diagnosis" or "Treatment", it should still count for "Neurological".
-            filter_fields = [
-                "disease_name", 
-                "overview", 
-                "symptoms_and_causes",
-                "diagnosis_and_tests",
-                "management_and_treatment"
-            ]
-            
-            # Create a query: disease_name:(...) OR overview:(...) OR ...
-            filter_parts = [f"{field}:{or_query}" for field in filter_fields]
-            filter_str = " OR ".join(filter_parts)
-            
-            params["fq"].append(filter_str)
+        # Optional topic filter (assuming a field like "topic" exists in Solr)
+        if topic:
+            params["fq"].append(f"topic:{topic}")
+
+        # Convert empty fq to string-less (Solr is fine with fq missing)
+        if not params["fq"]:
+            params.pop("fq")
 
         async with httpx.AsyncClient() as client:
             response = await client.get(SOLR_CORE_URL, params=params, timeout=10.0)
 
         if response.status_code != 200:
-            print(f"--- SOLR API ERROR ---")
-            print(f"Status: {response.status_code}")
-            print(f"Body: {response.text}")
-            raise HTTPException(status_code=500, detail=f"Solr Error: {response.text}")
+            detail = f"Solr error {response.status_code}: {response.text}"
+            print(detail)
+            raise HTTPException(status_code=502, detail="Error querying Solr")
 
         data = response.json()
-        
-        raw_docs = data.get("response", {}).get("docs", [])
-        highlighting = data.get("highlighting", {})
-        
-        clean_results = []
-        
-        for doc in raw_docs:
-            doc_id = doc.get("id", doc.get("source_url"))
-            
-            # Smart Snippet Selection
-            # 1. Try to find a highlight in 'overview'
-            # 2. If not, try 'symptoms_and_causes'
-            # 3. If no highlights, fallback to raw 'overview' text
-            snippet = ""
-            doc_highlights = highlighting.get(doc_id, {})
-            
-            if doc_highlights.get("overview"):
-                snippet = doc_highlights["overview"][0]
-            elif doc_highlights.get("symptoms_and_causes"):
-                snippet = doc_highlights["symptoms_and_causes"][0]
-            elif doc_highlights.get("management_and_treatment"):
-                snippet = doc_highlights["management_and_treatment"][0]
-            else:
-                # Fallback: get first 200 chars of overview
-                full_overview = doc.get("overview", "")
-                if isinstance(full_overview, list): full_overview = " ".join(full_overview)
-                snippet = full_overview[:200] + "..." if len(full_overview) > 200 else full_overview
+        raw_docs: List[dict] = data.get("response", {}).get("docs", [])
+        highlighting: dict = data.get("highlighting", {}) or {}
 
-            clean_results.append({
-                "id": doc_id,
-                "title": doc.get("disease_name", "Untitled"),
-                "url": doc.get("source_url", "#"),
-                "snippet": snippet,
-                "meta": "Medical Text"
-            })
+        if is_semantic:
+            await build_embeddings_if_needed()
+            # Re-rank the larger pool
+            reranked_docs = semantic_rerank(raw_docs, q)
+
+            # Now apply *pagination* after semantic ranking
+            start_idx = (page - 1) * rows
+            end_idx = start_idx + rows
+            raw_docs = reranked_docs[start_idx:end_idx]
+
+        clean_results: List[dict] = []
+        for doc in raw_docs:
+            doc = merge_highlighting(doc, highlighting)
+
+            clean_results.append(
+                {
+                    "id": doc.get("id", doc.get("source_url")),
+                    "title": doc.get("disease_name", "Untitled"),
+                    "url": doc.get("source_url", "#"),
+                    "snippet": doc.get("snippet", doc.get("overview", "")),
+                    "meta": "Medical Text",
+                }
+            )
 
         return {
             "results": clean_results,
             "total": data.get("response", {}).get("numFound", 0),
-            "facets": {}
+            "facets": {},
         }
 
+    except HTTPException:
+        # direct re-raise for HTTPExceptions
+        raise
     except Exception as e:
+        # Print the FULL error to your terminal so we can see what's wrong
         print("--- PYTHON SERVER ERROR ---")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# ===========================
+# Local dev entrypoint
+# ===========================
+
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8000)
