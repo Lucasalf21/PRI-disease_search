@@ -1,20 +1,39 @@
 # ClinicalSearch
 
-A search engine for **3,771 disease reference articles**, built with React, FastAPI, and Apache Solr.
+An academic information retrieval project for searching **3,771 disease reference articles** using React, FastAPI, Apache Solr, and sentence-transformer embeddings.
 
-## Key Features
-
-- **Semantic search** uses MiniLM embeddings and Solr vector search to retrieve relevant articles. [Final application](Milestone3/)
-- **Keyword search and relevance evaluation** pair a lexical search endpoint with judged queries and evaluation scripts. [Evaluation assets](Milestone2/)
-- **Search interface** offers autocomplete and highlights matching passages in results.
+The project explores the complete search pipeline, from corpus acquisition and preprocessing to lexical retrieval, relevance evaluation, and a semantic search interface.
 
 ![ClinicalSearch interface showing the search bar and results](Milestone3/image.png)
 
-See the [corpus preparation notes](Milestone1/README.md) for how the articles were collected.
+## Key Features
+
+- **Semantic retrieval:** embeds queries with `all-MiniLM-L6-v2` and retrieves articles using Solr's k-nearest-neighbour search over 384-dimensional vectors with cosine similarity.
+- **Lexical retrieval:** a separate eDisMax endpoint uses field and phrase boosts to prioritise disease names, overviews, symptoms, and treatment information.
+- **Search interface:** disease-name autocomplete, topic filters, pagination, highlighted excerpts, and links to the original articles.
+- **Retrieval evaluation:** six judged queries, relevance judgments, TREC-compatible evaluation scripts, and precision-recall plotting.
+
+## Architecture and Project Structure
+
+| Component | Responsibility |
+| --- | --- |
+| [Milestone 1](Milestone1/) | Collect and structure disease-reference content, analyse the corpus and convert it into CSV. |
+| [Milestone 2](Milestone2/) | Define the Solr schema, construct lexical queries, and evaluate the ranked results against relevance judgments. |
+| [Milestone 3](Milestone3/) | Generate document embeddings, configure the vector index, and serve search through the web application. |
+
+The React application calls the FastAPI backend, which embeds the query and submits it to the Solr index. Solr returns candidate articles and highlighting data, which the backend converts into paginated search results. The application uses the semantic endpoint by default; the lexical endpoint remains available separately for experimentation.
+
+The supplied semantic corpus contains precomputed document embeddings. [The embedding generator](Milestone3/get_embeddings.py) combines the structured disease fields into a single input, allowing the index to be rebuilt without training a custom model. The source acquisition workflow is documented in [Milestone 1](Milestone1/README.md).
 
 ## Run the final application
 
-You need Docker with Compose, Python 3, and curl. Use a fresh development Solr container. From the repository root, run the following commands.
+### Prerequisites
+
+- Docker with Docker Compose
+- Python 3 and curl on the host
+- Internet access for the initial container builds and model download
+
+Use a dedicated, fresh Solr container. From the repository root:
 
 ```bash
 cd Milestone3
@@ -28,8 +47,39 @@ Once the Solr core is ready, load the schema and import the supplied semantic co
 docker compose up --build
 ```
 
-The Solr count should be 3,771. Open the [frontend](http://localhost:5173) or the [API documentation](http://localhost:8000/docs). The first semantic query needs network access to download the `all-MiniLM-L6-v2` checkpoint. Stop the demo with `docker compose down` and `docker stop pri_proj` from `Milestone3`.
+The Solr document count should be 3,771. Open:
 
-## Snapshot status
+- [Search interface](http://localhost:5173)
+- [Interactive API documentation](http://localhost:8000/docs)
+- [Solr administration](http://localhost:8984/solr)
 
-The source, dependencies, schema, and corpus are included. [The initializer](Milestone3/script.sh) imports documents by ID into the existing core. Use a dedicated `diseases` core for this demo. Milestone 2 evaluation additionally expects a local [trec_eval](https://github.com/usnistgov/trec_eval) build. The source sites are listed in the Milestone 1 documentation.
+The first semantic query downloads the model checkpoint. Subsequent queries use the downloaded model files.
+
+### API endpoints
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /semantic_search?q=heart+disease` | Vector-based document retrieval |
+| `GET /search?q=heart+disease` | Weighted lexical retrieval |
+| `GET /autocomplete?q=diab` | Disease-name prefix suggestions |
+
+Both search endpoints accept pagination and an optional topic filter.
+
+To stop the demo, run from `Milestone3`:
+
+```bash
+docker compose down
+docker stop pri_proj
+```
+
+## Evaluation
+
+[Milestone 2](Milestone2/) contains six judged queries and scripts for converting query results and relevance judgments into TREC format, running [trec_eval](https://github.com/usnistgov/trec_eval), and plotting precision-recall curves.
+
+The evaluation requires the Milestone 2 lexical schema and a local build of `trec_eval` under `Milestone2/trec_eval`. Its [index setup script](Milestone2/script.sh) recreates the `diseases` core, so use a separate development container from the semantic application before running [evaluate.sh](Milestone2/evaluate.sh).
+
+These assets support offline retrieval experiments; they are not a validation of clinical accuracy or a benchmark of the final semantic endpoint.
+
+## Project Status
+
+ClinicalSearch is a university information retrieval prototype, not a diagnostic or medical advice system. The repository includes the application code, corpus, index schema and evaluation assets for local experimentation.
